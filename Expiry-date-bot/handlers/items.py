@@ -1,21 +1,25 @@
 import html
 from datetime import datetime
 
-from aiogram import Router, F
+from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from sqlalchemy import select
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from config import TZ
+from config import TZ, config
 from database.database import async_session_maker
 from database.models import ItemModel
+from formatting import format_items_list, shorten
 from handlers.start import get_main_menu_keyboard
 
 router = Router()
 
-MAX_NAME_LEN = 255
+MAX_NAME_LEN = 100        # максимальная длина названия при добавлении
+MAX_DELETE_BUTTONS = 90   # у Telegram лимит 100 кнопок на клавиатуру
+BUTTON_NAME_LEN = 16      # длина названия на кнопке удаления
 
 
 class AddItemState(StatesGroup):
@@ -29,9 +33,32 @@ def back_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+# ---------- Лимит товаров ----------
+async def limit_reached(session: AsyncSession, user_id: int) -> bool:
+    """Достиг ли пользователь лимита товаров. У администратора лимита нет."""
+    if user_id == config.admin_id:
+        return False
+
+    count = (await session.execute(
+        select(func.count()).select_from(ItemModel).where(ItemModel.user_id == user_id)
+    )).scalar_one()
+    return count >= config.max_items_per_user
+
+
+def limit_text() -> str:
+    return f"❌ Достигнут лимит: {config.max_items_per_user} товаров. Удалите ненужные, чтобы добавить новые."
+
+
 # ---------- Шаг 1: название ----------
 @router.callback_query(F.data == "btn_add")
 async def start_add_item(callback: CallbackQuery, state: FSMContext):
+    async with async_session_maker() as session:
+        reached = await limit_reached(session, callback.from_user.id)
+
+    if reached:
+        await callback.answer(limit_text(), show_alert=True)
+        return
+
     if isinstance(callback.message, Message):
         await callback.message.edit_text("✏️ Введите название товара:", reply_markup=back_keyboard())
     await state.set_state(AddItemState.waiting_for_name)
@@ -112,6 +139,12 @@ async def process_item_date(message: Message, state: FSMContext):
 
     try:
         async with async_session_maker() as session:
+            # Повторная проверка лимита уже при сохранении (защита от гонки)
+            if await limit_reached(session, user_id):
+                await state.clear()
+                await message.answer(limit_text(), reply_markup=get_main_menu_keyboard())
+                return
+
             session.add(ItemModel(
                 user_id=user_id,
                 name=item_name,
@@ -158,15 +191,11 @@ async def show_items(callback: CallbackQuery):
         await callback.answer()
         return
 
-    text = "📋 <b>Ваши товары:</b>\n\n"
-    for item in items:
-        text += f"▪️ <b>{html.escape(item.name)}</b> — годен до {item.expires_at.strftime('%d.%m.%Y')}\n"
-
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🗑 Удалить товар", callback_data="start_delete_menu")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="btn_back_to_menu")]
     ])
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await callback.message.edit_text(format_items_list(items), reply_markup=keyboard, parse_mode="HTML")
     await callback.answer()
 
 
@@ -184,22 +213,21 @@ async def render_delete_menu(message: Message, user_id: int):
         await message.edit_text("📦 Ваш список товаров пока пуст.", reply_markup=back_keyboard())
         return
 
-    def short(name: str, limit: int = 16) -> str:
-        return name if len(name) <= limit else name[:limit - 1] + "…"
-
+    shown = items[:MAX_DELETE_BUTTONS]
     buttons = [
-        InlineKeyboardButton(text=f"❌ {short(item.name)}", callback_data=f"del_item_{item.id}")
-        for item in items
+        InlineKeyboardButton(text=f"❌ {shorten(item.name, BUTTON_NAME_LEN)}", callback_data=f"del_item_{item.id}")
+        for item in shown
     ]
 
     # по 2 кнопки в ряд
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="btn_items")])
 
-    await message.edit_text(
-        "Выберите товар для удаления:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
-    )
+    text = "Выберите товар для удаления:"
+    if len(items) > len(shown):
+        text += f"\n(показаны ближайшие {len(shown)} из {len(items)})"
+
+    await message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data == "start_delete_menu")
@@ -243,5 +271,4 @@ async def delete_single_item(callback: CallbackQuery):
     await render_delete_menu(callback.message, callback.from_user.id)
 
     # Текст всплывающего уведомления в Telegram ограничен, поэтому длинное название обрезаем
-    shown_name = item_name if len(item_name) <= 60 else item_name[:59] + "…"
-    await callback.answer(f"🗑 «{shown_name}» удалено")
+    await callback.answer(f"🗑 «{shorten(item_name, 60)}» удалено")
